@@ -55,11 +55,11 @@
     - name: Create Keycloak users and Reset Workload Passwords
       tags:
         - keycloak
-      when: create_keycloak_users
+      when: sync_keycloak_users
       block:
         - name: Set fact for Users
           ansible.builtin.set_fact:
-            user_list: "{{ (user_list | default([])) + [{ 'username': username_prefix ~ ('%02d' | format(item)|string), 'password': common_password }] }}"
+            user_list: "{{ (user_list | default([])) + [{ 'username': username_prefix ~ ('%03d' | format(item)|string), 'password': common_password }] }}"
           loop: "{{ range(1, (num_users | int) + 1) }}"
 
         - name: Gather details about users
@@ -113,8 +113,12 @@
             name: "{{ ml.workspace.name }}"
             env: "{{ cdp_environment_name }}"
           register: __cml_ds
+          tags:
+            - always
 
         - name: Confirm the status of the CAI Workspace
+          tags:
+            - always
           ansible.builtin.assert:
             that:
               - __cml_ds.workspaces | length == 1
@@ -123,6 +127,8 @@
             quiet: yes
 
         - name: Assert that the Cloudera AI workspace key variable is set
+          tags:
+            - always
           ansible.builtin.assert:
             that:
               - ml_workspace_api_key is defined
@@ -130,6 +136,8 @@
             quiet: yes        
 
         - name: Set fact for the CAI Workspace API endpoint
+          tags:
+            - always
           ansible.builtin.set_fact:
             cml_workspace_api: "{{ __cml_ds.workspaces | map(attribute='instanceUrl') | first }}"
 
@@ -142,7 +150,7 @@
           cloudera.runtime.ml_project:
             endpoint: "{{ cml_workspace_api }}"
             api_key: "{{ ml_workspace_api_key }}"
-            name: "{{ ml.project.project_name_prefix +'-%02d' | format(__cai_proj_item + 1) }}"
+            name: "{{ ml.project.project_name_prefix +'-%03d' | format(__cai_proj_item + 1) }}"
             desc: "Agentic Studio HoL Project {{ __cai_proj_item + 1 }}"
             runtime: ml_runtime
             template: git
@@ -190,6 +198,13 @@
                 editor: "PBJ Workbench"
                 kernel: "Python 3.10"
               register: __standard
+
+            - name: Verify a compatible helper job runtime is available
+              ansible.builtin.assert:
+                that:
+                  - __standard.runtimes | length > 0
+                fail_msg: "No Standard edition PBJ Workbench Python 3.10 runtime is available. Enable a matching runtime in the Cloudera AI workspace runtime catalog before rerunning."
+                quiet: yes
 
             - name: Discover the Spark 3.5.1 runtime addon
               ansible.builtin.uri:
@@ -274,11 +289,18 @@
                 kernel: "Python 3.10"
               register: __standard
 
+            - name: Verify a compatible bootstrap job runtime is available
+              ansible.builtin.assert:
+                that:
+                  - __standard.runtimes | length > 0
+                fail_msg: "No Standard edition PBJ Workbench Python 3.10 runtime is available. Enable a matching runtime in the Cloudera AI workspace runtime catalog before rerunning."
+                quiet: yes
+
             - name: Configure the Bootstrap job for each project
               cloudera.runtime.ml_project_job:
                 endpoint: "{{ cml_workspace_api }}"
                 api_key: "{{ ml_workspace_api_key }}"
-                project_name: "{{ ml.project.project_name_prefix +'-%02d' | format(__cai_proj_item + 1) }}"
+                project_name: "{{ ml.project.project_name_prefix +'-%03d' | format(__cai_proj_item + 1) }}"
                 name: Bootstrap Python Dependencies
                 script: "bootstrap.py"
                 runtime: "{{ job_runtime }}"
@@ -312,7 +334,7 @@
                 jid: "{{ async_result_item.ansible_job_id }}"
               register: job_result
               until: job_result.finished
-              retries: 60
+              retries: 125 # Cover the one-hour async timeout plus a polling buffer.
               delay: 30
               loop_control:
                 loop_var: async_result_item     
@@ -326,35 +348,31 @@
           block:
             - name: Start Setup of Studio
               ansible.builtin.include_role:
-                name: cloudera.runtime.cai_ai_studios
+                name: cloudera.runtime.cai_ai_studio_runtime
               vars:
                 cai_ai_studio_async_setup: true
-                ai_studio: "agent_studio"
-                cai_project: "{{ ml.project.project_name_prefix +'-%02d' | format(__cai_proj_item + 1) }}"
+                cai_ai_studio_mode_enabled: true
+                cai_project: "{{ ml.project.project_name_prefix +'-%03d' | format(__cai_proj_item + 1) }}"
                 cai_workspace_api: "{{ cml_workspace_api }}"
                 cai_workbench_api_key: "{{ ml_workspace_api_key }}"            
                 cai_user: "{{ __user.users | map(attribute='workloadUsername') | first }}"
-                cai_runtime_image_name: "{{ ml.ai_studios.agent_studio.runtime_image_name }}" 
-                cai_environment_variables: "{{ ml.ai_studios.agent_studio.cai_environment_variables }}"
               loop_control:
                 loop_var: __cai_proj_item     
               loop: "{{ range(0, ml.project.num_projects | int) }}"
 
-            # - name: Wait for Studio Setup to Complete
-            #   ansible.builtin.include_role:
-            #     name: cloudera.runtime.cai_ai_studios
-            #   vars:
-            #     cai_ai_studio_async_setup: false
-            #     ai_studio: "agent_studio"
-            #     cai_project: "{{ ml.project.project_name_prefix +'-%02d' | format(__cai_proj_item + 1) }}"
-            #     cai_workspace_api: "{{ cml_workspace_api }}"
-            #     cai_workbench_api_key: "{{ ml_workspace_api_key }}"            
-            #     cai_user: "{{ __user.users | map(attribute='workloadUsername') | first }}"
-            #     cai_runtime_image_name: "{{ ml.ai_studios.agent_studio.runtime_image_name }}" 
-            #     cai_environment_variables: "{{ ml.ai_studios.agent_studio.cai_environment_variables }}"
-            #   loop_control:
-            #     loop_var: __cai_proj_item     
-            #   loop: "{{ range(0, ml.project.num_projects | int) }}"
+            - name: Wait for Studio Setup to Complete
+              ansible.builtin.include_role:
+                name: cloudera.runtime.cai_ai_studio_runtime
+              vars:
+                cai_ai_studio_async_setup: true
+                cai_ai_studio_mode_enabled: true
+                cai_project: "{{ ml.project.project_name_prefix +'-%03d' | format(__cai_proj_item + 1) }}"
+                cai_workspace_api: "{{ cml_workspace_api }}"
+                cai_workbench_api_key: "{{ ml_workspace_api_key }}"            
+                cai_user: "{{ __user.users | map(attribute='workloadUsername') | first }}"
+              loop_control:
+                loop_var: __cai_proj_item     
+              loop: "{{ range(0, ml.project.num_projects | int) }}"
 
             - name: Pause until Agent Studio is fully available
               ansible.builtin.pause:
@@ -366,11 +384,15 @@
           when: ml.ai_studios.agent_studio is defined
           tags:
             - agent_studio
+            - register_model
           ansible.builtin.include_role:
             name: cloudera.runtime.cai_register_model
+            apply:
+              tags:
+                - register_model
           vars:      
             ai_studio: "agent_studio"
-            cai_project: "{{ ml.project.project_name_prefix +'-%02d' | format(__cai_proj_item + 1) }}"
+            cai_project: "{{ ml.project.project_name_prefix +'-%03d' | format(__cai_proj_item + 1) }}"
             cai_workspace_api: "{{ cml_workspace_api }}"
             cai_workbench_api_key: "{{ ml_workspace_api_key }}"            
             cai_user: "{{ __user.users | map(attribute='workloadUsername') | first }}"
@@ -388,7 +410,7 @@
 #         #     name: cai_create_tool_templates
 #         #   vars:    
 #         #     ai_studio: "agent_studio"
-#         #     cai_project: "{{ ml.project.project_name_prefix +'-%02d' | format(__cai_proj_item + 1) }}"
+#         #     cai_project: "{{ ml.project.project_name_prefix +'-%03d' | format(__cai_proj_item + 1) }}"
 #         #     cai_workspace_api: "{{ cml_workspace_api }}"
 #         #     cai_workbench_api_key: "{{ ml_workspace_api_key }}"            
 #         #     cai_user: "{{ __user.users | map(attribute='workloadUsername') | first }}"
